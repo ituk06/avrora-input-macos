@@ -1,6 +1,8 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
+import QuartzCore
+import UniformTypeIdentifiers
 
 private enum Timing {
     static let characterDelay: TimeInterval = 0.09
@@ -48,13 +50,83 @@ private struct TypingSession {
     var lastRest = ProcessInfo.processInfo.systemUptime
 }
 
+private func canSend(to target: pid_t, foreground: pid_t?) -> Bool {
+    target > 0 && target == foreground
+}
+
+@MainActor
+private final class WallpaperView: NSView {
+    private let imageView = NSImageView()
+    private let imagePanel = NSView()
+    private let shade = CAGradientLayer()
+    var hasImage: Bool { imageView.image != nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor(srgbRed: 0.055, green: 0.065, blue: 0.13, alpha: 1).cgColor
+        shade.colors = [
+            NSColor(srgbRed: 0.035, green: 0.045, blue: 0.09, alpha: 0.98).cgColor,
+            NSColor(srgbRed: 0.08, green: 0.08, blue: 0.16, alpha: 1).cgColor
+        ]
+        shade.startPoint = CGPoint(x: 0, y: 0.5)
+        shade.endPoint = CGPoint(x: 1, y: 0.5)
+        layer?.addSublayer(shade)
+
+        imagePanel.wantsLayer = true
+        imagePanel.layer?.cornerRadius = 14
+        imagePanel.layer?.masksToBounds = true
+        addSubview(imagePanel)
+        imageView.imageScaling = .scaleAxesIndependently
+        imageView.setAccessibilityElement(false)
+        imagePanel.addSubview(imageView)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func loadGIF(from url: URL) -> Bool {
+        guard let image = NSImage(contentsOf: url), image.isValid else { return false }
+        imageView.animates = false
+        imageView.image = image
+        needsLayout = true
+        return true
+    }
+
+    func setPlaying(_ playing: Bool) {
+        imageView.animates = playing
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        shade.frame = bounds
+        guard let size = imageView.image?.size, size.width > 0, size.height > 0 else { return }
+        let stage = CGRect(x: bounds.width * 0.46 + 54, y: 24,
+                           width: bounds.width * 0.54 - 82, height: bounds.height - 75)
+        let scale = min(stage.width / size.width, stage.height / size.height)
+        let width = size.width * scale
+        let height = size.height * scale
+        imagePanel.frame = CGRect(x: stage.midX - width / 2, y: stage.midY - height / 2,
+                                  width: width, height: height)
+        imageView.frame = imagePanel.bounds
+    }
+}
+
 @MainActor
 private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
+    private var glass: NSVisualEffectView!
+    private var wallpaper: WallpaperView!
+    private var glassWidth: NSLayoutConstraint!
+    private var wallpaperWidth: NSLayoutConstraint!
+    private var glassMenuItem: NSMenuItem!
+    private var wallpaperMenuItem: NSMenuItem!
+    private var glassFrameBeforeExpansion: NSRect?
     private let editor = NSTextView()
     private let status = NSTextField(wrappingLabelWithString: "")
     private let accessStatus = NSTextField(labelWithString: "")
-    private let startButton = NSButton(title: "Начать через 3 сек.", target: nil, action: nil)
+    private let targets = NSPopUpButton(frame: .zero, pullsDown: false)
     private var testPanel: NSPanel?
     private var testField: NSTextView?
     private let testSample = "Ab_09\nПривет"
@@ -62,15 +134,21 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var session: TypingSession?
     private var handler: EventHandlerRef?
     private var hotkeys: [EventHotKeyRef] = []
+    private var startShortcut: String?
     private let signature: OSType = 0x48544B4D
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildWindow()
         buildMenu()
-        let haveHotkeys = registerHotkeys()
-        status.stringValue = haveHotkeys
-            ? "F3 открывает это окно. F4 запускает или останавливает набор."
-            : "Горячие клавиши заняты. Используйте меню «Ввод» или кнопку запуска."
+        let defaults = UserDefaults.standard
+        if let url = defaults.url(forKey: "wallpaperGIF") {
+            _ = wallpaper.loadGIF(from: url)
+        }
+        applyWallpaper(wallpaper.hasImage && defaults.bool(forKey: "showWallpaper"))
+        registerHotkeys()
+        status.stringValue = startShortcut.map {
+            "Поставьте курсор в нужное поле. Используйте «Начать ввод» или \($0) в выбранном приложении."
+        } ?? "Клавиша запуска занята. Используйте кнопку «Начать ввод»."
         showEditor()
     }
 
@@ -81,6 +159,7 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         refreshAccessStatus()
+        refreshTargets()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -96,21 +175,28 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func buildWindow() {
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 610, height: 380),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 850, height: 515),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false
         )
-        window.title = "HTK"
-        window.minSize = NSSize(width: 460, height: 270)
+        window.title = "Avrora Input"
+        window.minSize = NSSize(width: 700, height: 365)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.delegate = self
         window.center()
 
-        let label = NSTextField(labelWithString: "Текст для посимвольного ввода")
-        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        let label = NSTextField(labelWithString: "Посимвольный ввод")
+        label.font = .systemFont(ofSize: 30, weight: .semibold)
+        label.textColor = NSColor(srgbRed: 0.96, green: 0.95, blue: 1, alpha: 1)
 
         let scroll = NSScrollView()
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
         scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
         scroll.documentView = editor
         editor.frame = scroll.contentView.bounds
         editor.isVerticallyResizable = true
@@ -121,43 +207,83 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editor.isAutomaticDashSubstitutionEnabled = false
         editor.isAutomaticTextReplacementEnabled = false
         editor.isAutomaticSpellingCorrectionEnabled = false
-        editor.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        editor.textContainerInset = NSSize(width: 8, height: 8)
+        editor.drawsBackground = false
+        editor.textColor = NSColor(srgbRed: 0.95, green: 0.94, blue: 0.99, alpha: 1)
+        editor.insertionPointColor = NSColor(srgbRed: 0.76, green: 0.69, blue: 1, alpha: 1)
+        editor.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+        editor.textContainerInset = NSSize(width: 12, height: 12)
         editor.setAccessibilityLabel("Текст для ввода")
 
-        status.textColor = .secondaryLabelColor
+        let editorPanel = NSBox()
+        editorPanel.boxType = .custom
+        editorPanel.titlePosition = .noTitle
+        editorPanel.borderWidth = 1
+        editorPanel.cornerRadius = 12
+        editorPanel.borderColor = NSColor(srgbRed: 0.62, green: 0.60, blue: 0.84, alpha: 0.55)
+        editorPanel.fillColor = NSColor(srgbRed: 0.055, green: 0.063, blue: 0.12, alpha: 0.67)
+        editorPanel.contentViewMargins = NSSize(width: 2, height: 2)
+        editorPanel.contentView = scroll
+
+        status.textColor = NSColor(srgbRed: 0.76, green: 0.76, blue: 0.87, alpha: 1)
         status.maximumNumberOfLines = 2
-        accessStatus.textColor = .secondaryLabelColor
+        accessStatus.textColor = NSColor(srgbRed: 0.84, green: 0.81, blue: 0.96, alpha: 1)
 
         let permission = NSButton(title: "Разрешить ввод", target: self, action: #selector(requestAccess))
         let test = NSButton(title: "Проверить ввод", target: self, action: #selector(testTyping))
         let stop = NSButton(title: "Стоп", target: self, action: #selector(stopTyping))
-        startButton.target = self
-        startButton.action = #selector(startDelayed)
-        startButton.bezelStyle = .rounded
+        let start = NSButton(title: "Начать ввод", target: self, action: #selector(startInSelectedApplication))
+        start.bezelStyle = .rounded
+        start.bezelColor = NSColor(srgbRed: 0.43, green: 0.32, blue: 0.76, alpha: 1)
+        start.font = .systemFont(ofSize: 13, weight: .semibold)
+        targets.setAccessibilityLabel("Целевое приложение")
+        let targetRow = NSStackView(views: [NSTextField(labelWithString: "Целевое приложение"), targets])
+        targetRow.orientation = .horizontal
+        targetRow.spacing = 8
         let spacer = NSView()
-        let controls = NSStackView(views: [permission, test, spacer, stop, startButton])
+        let controls = NSStackView(views: [permission, test, spacer, stop, start])
         controls.orientation = .horizontal
         controls.spacing = 8
 
-        let layout = NSStackView(views: [label, scroll, accessStatus, status, controls])
+        let layout = NSStackView(views: [label, editorPanel, targetRow, accessStatus, status, controls])
         layout.orientation = .vertical
         layout.alignment = .leading
-        layout.spacing = 12
+        layout.spacing = 14
         layout.translatesAutoresizingMaskIntoConstraints = false
 
         let content = NSView()
+        glass = NSVisualEffectView()
+        glass.blendingMode = .behindWindow
+        glass.material = .hudWindow
+        glass.state = .active
+        let tint = NSView()
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = NSColor(srgbRed: 0.065, green: 0.065, blue: 0.14, alpha: 0.35).cgColor
+        tint.frame = glass.bounds
+        tint.autoresizingMask = [.width, .height]
+        glass.addSubview(tint)
+        wallpaper = WallpaperView()
+        for background in [glass as NSView, wallpaper as NSView] {
+            background.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(background)
+            NSLayoutConstraint.activate([
+                background.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                background.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                background.topAnchor.constraint(equalTo: content.topAnchor),
+                background.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+            ])
+        }
         content.addSubview(layout)
         window.contentView = content
+        glassWidth = layout.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28)
+        wallpaperWidth = layout.widthAnchor.constraint(equalTo: content.widthAnchor, multiplier: 0.46)
         NSLayoutConstraint.activate([
-            layout.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
-            layout.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
-            layout.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
-            layout.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18),
-            scroll.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            layout.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
+            layout.topAnchor.constraint(equalTo: content.topAnchor, constant: 51),
+            layout.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
+            editorPanel.widthAnchor.constraint(equalTo: layout.widthAnchor),
             status.widthAnchor.constraint(equalTo: layout.widthAnchor),
             controls.widthAnchor.constraint(equalTo: layout.widthAnchor),
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 105)
+            editorPanel.heightAnchor.constraint(greaterThanOrEqualToConstant: 105)
         ])
     }
 
@@ -165,7 +291,7 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Завершить HTK", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Завершить Avrora Input", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
 
@@ -183,8 +309,8 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let typing = NSMenu(title: "Ввод")
         for (title, selector) in [
-            ("Открыть окно HTK", #selector(showEditor)),
-            ("Начать через 3 секунды", #selector(startDelayed)),
+            ("Открыть окно Avrora Input", #selector(showEditor)),
+            ("Начать ввод", #selector(startInSelectedApplication)),
             ("Остановить ввод", #selector(stopTyping))
         ] {
             typing.addItem(withTitle: title, action: selector, keyEquivalent: "").target = self
@@ -192,10 +318,77 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let typingItem = NSMenuItem()
         typingItem.submenu = typing
         main.addItem(typingItem)
+
+        let appearance = NSMenu(title: "Оформление")
+        glassMenuItem = appearance.addItem(withTitle: "Прозрачное", action: #selector(showGlass), keyEquivalent: "")
+        glassMenuItem.target = self
+        wallpaperMenuItem = appearance.addItem(withTitle: "GIF-фон", action: #selector(showWallpaper), keyEquivalent: "")
+        wallpaperMenuItem.target = self
+        appearance.addItem(withTitle: "Выбрать GIF…", action: #selector(chooseWallpaper), keyEquivalent: "").target = self
+        let appearanceItem = NSMenuItem()
+        appearanceItem.submenu = appearance
+        main.addItem(appearanceItem)
         NSApp.mainMenu = main
     }
 
-    private func registerHotkeys() -> Bool {
+    @objc private func showGlass() { applyWallpaper(false) }
+
+    @objc private func showWallpaper() {
+        if wallpaper.hasImage {
+            applyWallpaper(true)
+        } else {
+            chooseWallpaper()
+        }
+    }
+
+    @objc private func chooseWallpaper() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.gif]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Выбрать GIF"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self, let url = panel.url else { return }
+            guard self.wallpaper.loadGIF(from: url) else {
+                self.status.stringValue = "Не удалось открыть выбранную GIF."
+                return
+            }
+            UserDefaults.standard.set(url, forKey: "wallpaperGIF")
+            self.applyWallpaper(true)
+        }
+    }
+
+    private func applyWallpaper(_ enabled: Bool) {
+        glassWidth.isActive = false
+        wallpaperWidth.isActive = false
+        glass.isHidden = enabled
+        wallpaper.isHidden = !enabled
+        wallpaper.setPlaying(enabled)
+        (enabled ? wallpaperWidth : glassWidth).isActive = true
+        let previousFrame = window.frame
+        let availableWidth = window.screen?.visibleFrame.width ?? 1_080
+        let gifMinimumWidth = min(1_000, availableWidth)
+        window.minSize = NSSize(width: enabled ? gifMinimumWidth : 700, height: 365)
+        if enabled && previousFrame.width < gifMinimumWidth {
+            glassFrameBeforeExpansion = previousFrame
+            var expanded = previousFrame
+            let desiredWidth = min(1_080, availableWidth)
+            expanded.origin.x -= (desiredWidth - expanded.width) / 2
+            expanded.size.width = desiredWidth
+            if let visible = window.screen?.visibleFrame {
+                expanded.origin.x = max(visible.minX, min(expanded.origin.x, visible.maxX - desiredWidth))
+            }
+            window.setFrame(expanded, display: true)
+        } else if !enabled, let glassFrameBeforeExpansion {
+            self.glassFrameBeforeExpansion = nil
+            window.setFrame(glassFrameBeforeExpansion, display: true)
+        }
+        glassMenuItem.state = enabled ? .off : .on
+        wallpaperMenuItem.state = enabled ? .on : .off
+        UserDefaults.standard.set(enabled, forKey: "showWallpaper")
+    }
+
+    private func registerHotkeys() {
         var type = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)
         )
@@ -218,17 +411,23 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler
         )
-        guard result == noErr else { return false }
-
-        for (key, id) in [(kVK_F3, UInt32(3)), (kVK_F4, UInt32(4))] {
+        guard result == noErr else { return }
+        func register(_ key: Int, id: UInt32, modifiers: UInt32 = 0) -> Bool {
             var reference: EventHotKeyRef?
             let result = RegisterEventHotKey(
-                UInt32(key), 0, EventHotKeyID(signature: signature, id: id),
+                UInt32(key), modifiers, EventHotKeyID(signature: signature, id: id),
                 GetApplicationEventTarget(), 0, &reference
             )
-            if result == noErr, let reference { hotkeys.append(reference) }
+            guard result == noErr, let reference else { return false }
+            hotkeys.append(reference)
+            return true
         }
-        return hotkeys.count == 2
+        _ = register(kVK_F3, id: 3)
+        if register(kVK_F4, id: 4) {
+            startShortcut = "F4"
+        } else if register(kVK_F4, id: 4, modifiers: UInt32(controlKey | optionKey)) {
+            startShortcut = "Control–Option–F4"
+        }
     }
 
     private func handleHotkey(_ id: UInt32) {
@@ -236,8 +435,6 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showEditor()
         } else if session != nil || pending != nil {
             stopTyping()
-        } else if NSApp.isActive {
-            startDelayed()
         } else {
             beginTyping()
         }
@@ -249,6 +446,33 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(editor)
         refreshAccessStatus()
+        refreshTargets()
+    }
+
+    private var selectedApplication: NSRunningApplication? {
+        targets.selectedItem?.representedObject as? NSRunningApplication
+    }
+
+    private func refreshTargets() {
+        let selectedPID = selectedApplication?.processIdentifier
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let applications = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.processIdentifier != ownPID && $0.localizedName != nil
+        }.sorted {
+            ($0.localizedName ?? "").localizedStandardCompare($1.localizedName ?? "") == .orderedAscending
+        }
+        targets.removeAllItems()
+        targets.addItem(withTitle: "Выберите приложение")
+        let duplicateNames = Dictionary(grouping: applications, by: { $0.localizedName ?? "" })
+        for application in applications {
+            guard let name = application.localizedName else { continue }
+            let label = duplicateNames[name, default: []].count > 1
+                ? "\(name) (\(application.processIdentifier))" : name
+            let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+            item.representedObject = application
+            targets.menu?.addItem(item)
+            if selectedPID == application.processIdentifier { targets.select(item) }
+        }
     }
 
     private func refreshAccessStatus() {
@@ -261,20 +485,12 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if CGPreflightPostEventAccess() || CGRequestPostEventAccess() {
             status.stringValue = "Отправка клавиатурных событий разрешена."
         } else {
-            status.stringValue = "Разрешите HTK в «Конфиденциальность и безопасность → Универсальный доступ»."
+            status.stringValue = "Разрешите Avrora Input в «Конфиденциальность и безопасность → Универсальный доступ»."
             if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                 NSWorkspace.shared.open(settings)
             }
         }
         refreshAccessStatus()
-    }
-
-    @objc private func startDelayed() {
-        guard session == nil, pending == nil else { return }
-        guard canStart(text: editor.string) else { return }
-        status.stringValue = "Переключитесь в целевое поле. Ввод начнётся через 3 секунды."
-        NSApp.hide(nil)
-        schedule(after: 3) { self.beginTyping() }
     }
 
     @objc private func testTyping() {
@@ -284,7 +500,7 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             styleMask: [.titled, .closable],
             backing: .buffered, defer: false
         )
-        panel.title = "Проверка ввода HTK"
+        panel.title = "Проверка ввода Avrora Input"
         panel.isReleasedWhenClosed = false
         let instructions = NSTextField(labelWithString: "Ожидается две строки: Ab_09 и Привет")
         instructions.frame = NSRect(x: 14, y: 116, width: 370, height: 22)
@@ -312,34 +528,81 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func canStart(text: String) -> Bool {
         guard !text.isEmpty else {
             showEditor()
-            status.stringValue = "Введите текст в окно HTK."
+            status.stringValue = "Введите текст в окно Avrora Input."
             return false
         }
         guard CGPreflightPostEventAccess() else {
             showEditor()
-            status.stringValue = "Нажмите «Разрешить ввод» и дайте HTK доступ в настройках macOS."
+            status.stringValue = "Нажмите «Разрешить ввод» и дайте Avrora Input доступ в настройках macOS."
             return false
         }
         return true
     }
 
-    private func beginTyping() {
+    private func targetForTyping() -> NSRunningApplication? {
+        guard let target = selectedApplication, !target.isTerminated else {
+            showEditor()
+            status.stringValue = "Выберите запущенное целевое приложение в Avrora Input."
+            return nil
+        }
+        return target
+    }
+
+    @objc private func startInSelectedApplication() {
+        guard session == nil, pending == nil, let target = targetForTyping() else { return }
         let text = editor.string
         guard canStart(text: text) else { return }
-        guard let target = NSWorkspace.shared.frontmostApplication,
-              target.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            showEditor()
-            status.stringValue = "Сначала выберите поле в другом приложении."
+        let name = target.localizedName ?? "выбранное приложение"
+        guard target.activate(options: [.activateIgnoringOtherApps]) else {
+            status.stringValue = "Не удалось переключиться в \(name)."
             return
         }
+        status.stringValue = "Переключение в \(name)."
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        schedule(after: 0.25) {
+            self.waitForApplication(target, text: text, deadline: deadline)
+        }
+    }
+
+    private func waitForApplication(_ target: NSRunningApplication, text: String, deadline: TimeInterval) {
+        guard !target.isTerminated else {
+            finish("Ввод отменён: выбранное приложение закрыто.")
+            return
+        }
+        if canSend(to: target.processIdentifier,
+                   foreground: NSWorkspace.shared.frontmostApplication?.processIdentifier) {
+            startSession(target: target, text: text)
+        } else if ProcessInfo.processInfo.systemUptime < deadline {
+            schedule(after: 0.1) { self.waitForApplication(target, text: text, deadline: deadline) }
+        } else {
+            finish("Ввод отменён: выбранное приложение не стало активным.")
+        }
+    }
+
+    private func beginTyping() {
+        guard let target = targetForTyping() else { return }
+        let targetName = target.localizedName ?? "выбранное приложение"
+        guard canSend(to: target.processIdentifier,
+                      foreground: NSWorkspace.shared.frontmostApplication?.processIdentifier) else {
+            status.stringValue = "Ввод не начат. Поставьте курсор в \(targetName) и нажмите \(startShortcut ?? "F4")."
+            return
+        }
+        let text = editor.string
+        guard canStart(text: text) else { return }
+        startSession(target: target, text: text)
+    }
+
+    private func startSession(target: NSRunningApplication, text: String) {
+        let targetName = target.localizedName ?? "выбранное приложение"
         session = TypingSession(target: target.processIdentifier, scalars: normalizedScalars(text))
-        status.stringValue = "Идёт ввод в \(target.localizedName ?? "активное приложение"). F4 останавливает набор."
+        status.stringValue = "Идёт ввод в \(targetName). \(startShortcut ?? "F4") останавливает набор."
         typeNext()
     }
 
     private func typeNext() {
         guard var current = session else { return }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == current.target else {
+        guard canSend(to: current.target,
+                      foreground: NSWorkspace.shared.frontmostApplication?.processIdentifier) else {
             finish("Ввод остановлен: активное приложение изменилось.")
             return
         }
@@ -364,8 +627,8 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        down.postToPid(current.target)
+        up.postToPid(current.target)
         current.position += 1
         let delay = Timing.nextDelay(now: ProcessInfo.processInfo.systemUptime, lastRest: &current.lastRest)
         session = current
@@ -395,6 +658,10 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 private func selfTest() {
+    precondition(canSend(to: 123, foreground: 123))
+    precondition(!canSend(to: 123, foreground: 456))
+    precondition(!canSend(to: 123, foreground: nil))
+    precondition(!canSend(to: 0, foreground: 0))
     precondition(normalizedScalars("a\r\nб\rc\n").map(\.value) == [97, 10, 1073, 10, 99, 10])
     for scalar in "aЖ😀\n".unicodeScalars {
         let (down, up) = keyboardEvents(for: scalar)!
@@ -416,7 +683,7 @@ private func selfTest() {
     precondition(Timing.nextDelay(now: 0, lastRest: &previousRest) == 0.09)
     precondition(Timing.nextDelay(now: 4.98, lastRest: &previousRest) == 1.09)
     precondition(abs(previousRest - 6.07) < 0.001)
-    print("PASS: Unicode, Return, CRLF and timing")
+    print("PASS: selected target, Unicode, Return, CRLF and timing")
 }
 
 if CommandLine.arguments.contains("--self-test") {

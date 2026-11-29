@@ -4,9 +4,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 mkdir -p dist
 build_dir="$(mktemp -d)"
 trap 'rm -rf "$build_dir"' EXIT
-bundle="$build_dir/HTK.app"
+payload="$build_dir/payload"
+bundle="$payload/Avrora Input.app"
 mkdir -p "$bundle/Contents/MacOS"
-cp Info.plist "$bundle/Contents/Info.plist"
+cp -X Info.plist "$bundle/Contents/Info.plist"
 
 for architecture in arm64 x86_64; do
     swiftc -O -module-cache-path "$build_dir/cache-$architecture" \
@@ -19,5 +20,11 @@ lipo -create "$build_dir/HTK-arm64" "$build_dir/HTK-x86_64" \
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 "$bundle/Contents/MacOS/HTK" --self-test
-ditto -c -k --norsrc --keepParent "$bundle" "$build_dir/HTK-macOS.zip"
-mv "$build_dir/HTK-macOS.zip" dist/HTK-macOS.zip
+
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+components="$build_dir/components.plist"
+pkgbuild --analyze --root "$payload" "$components"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$components"
+pkgbuild --root "$payload" --component-plist "$components" --install-location /Applications \
+    --identifier local.htk.macos.pkg --version "$version" "$build_dir/Avrora-Input-macOS.pkg"
+mv "$build_dir/Avrora-Input-macOS.pkg" "dist/Avrora-Input-macOS-$version.pkg"
