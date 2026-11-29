@@ -54,38 +54,38 @@ private func canSend(to target: pid_t, foreground: pid_t?) -> Bool {
     target > 0 && target == foreground
 }
 
+private struct BackgroundChoice {
+    let id: String
+    let title: String
+    let url: URL
+}
+
 @MainActor
 private final class WallpaperView: NSView {
     private let imageView = NSImageView()
-    private let imagePanel = NSView()
+    private let scrim = NSView()
     private let shade = CAGradientLayer()
-    var hasImage: Bool { imageView.image != nil }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.masksToBounds = true
         layer?.backgroundColor = NSColor(srgbRed: 0.055, green: 0.065, blue: 0.13, alpha: 1).cgColor
-        shade.colors = [
-            NSColor(srgbRed: 0.035, green: 0.045, blue: 0.09, alpha: 0.98).cgColor,
-            NSColor(srgbRed: 0.08, green: 0.08, blue: 0.16, alpha: 1).cgColor
-        ]
-        shade.startPoint = CGPoint(x: 0, y: 0.5)
-        shade.endPoint = CGPoint(x: 1, y: 0.5)
-        layer?.addSublayer(shade)
-
-        imagePanel.wantsLayer = true
-        imagePanel.layer?.cornerRadius = 14
-        imagePanel.layer?.masksToBounds = true
-        addSubview(imagePanel)
         imageView.imageScaling = .scaleAxesIndependently
         imageView.setAccessibilityElement(false)
-        imagePanel.addSubview(imageView)
+        addSubview(imageView)
+        scrim.wantsLayer = true
+        addSubview(scrim)
+        shade.colors = [0.82, 0.15, 0.14, 0.73].map {
+            NSColor(srgbRed: 0.03, green: 0.035, blue: 0.075, alpha: $0).cgColor
+        }
+        shade.locations = [0, 0.30, 0.72, 1]
+        scrim.layer?.addSublayer(shade)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func loadGIF(from url: URL) -> Bool {
+    func load(from url: URL) -> Bool {
         guard let image = NSImage(contentsOf: url), image.isValid else { return false }
         imageView.animates = false
         imageView.image = image
@@ -95,22 +95,22 @@ private final class WallpaperView: NSView {
 
     func setPlaying(_ playing: Bool) {
         imageView.animates = playing
-        needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        shade.frame = bounds
+        scrim.frame = bounds
+        shade.frame = scrim.bounds
         guard let size = imageView.image?.size, size.width > 0, size.height > 0 else { return }
-        let stage = CGRect(x: bounds.width * 0.46 + 54, y: 24,
-                           width: bounds.width * 0.54 - 82, height: bounds.height - 75)
-        let scale = min(stage.width / size.width, stage.height / size.height)
-        let width = size.width * scale
-        let height = size.height * scale
-        imagePanel.frame = CGRect(x: stage.midX - width / 2, y: stage.midY - height / 2,
-                                  width: width, height: height)
-        imageView.frame = imagePanel.bounds
+        imageView.frame = backgroundFrame(image: size, in: bounds)
     }
+}
+
+private func backgroundFrame(image: NSSize, in bounds: NSRect) -> NSRect {
+    let scale = max(bounds.width / image.width, bounds.height / image.height)
+    let size = NSSize(width: image.width * scale, height: image.height * scale)
+    return NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                  width: size.width, height: size.height)
 }
 
 @MainActor
@@ -118,11 +118,10 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private var glass: NSVisualEffectView!
     private var wallpaper: WallpaperView!
-    private var glassWidth: NSLayoutConstraint!
-    private var wallpaperWidth: NSLayoutConstraint!
-    private var glassMenuItem: NSMenuItem!
-    private var wallpaperMenuItem: NSMenuItem!
-    private var glassFrameBeforeExpansion: NSRect?
+    private var appearanceMenu: NSMenu!
+    private let appearancePicker = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var backgrounds: [BackgroundChoice] = []
+    private var selectedBackgroundID: String?
     private let editor = NSTextView()
     private let status = NSTextField(wrappingLabelWithString: "")
     private let accessStatus = NSTextField(labelWithString: "")
@@ -140,11 +139,7 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildWindow()
         buildMenu()
-        let defaults = UserDefaults.standard
-        if let url = defaults.url(forKey: "wallpaperGIF") {
-            _ = wallpaper.loadGIF(from: url)
-        }
-        applyWallpaper(wallpaper.hasImage && defaults.bool(forKey: "showWallpaper"))
+        restoreBackgrounds()
         registerHotkeys()
         status.stringValue = startShortcut.map {
             "Поставьте курсор в нужное поле. Используйте «Начать ввод» или \($0) в выбранном приложении."
@@ -244,7 +239,14 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controls.orientation = .horizontal
         controls.spacing = 8
 
-        let layout = NSStackView(views: [label, editorPanel, targetRow, accessStatus, status, controls])
+        appearancePicker.setAccessibilityLabel("Оформление")
+        appearancePicker.bezelStyle = .rounded
+        let header = NSStackView(views: [label, NSView(), appearancePicker])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 12
+
+        let layout = NSStackView(views: [header, editorPanel, targetRow, accessStatus, status, controls])
         layout.orientation = .vertical
         layout.alignment = .leading
         layout.spacing = 14
@@ -274,10 +276,10 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         content.addSubview(layout)
         window.contentView = content
-        glassWidth = layout.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28)
-        wallpaperWidth = layout.widthAnchor.constraint(equalTo: content.widthAnchor, multiplier: 0.46)
         NSLayoutConstraint.activate([
             layout.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
+            layout.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28),
+            header.widthAnchor.constraint(equalTo: layout.widthAnchor),
             layout.topAnchor.constraint(equalTo: content.topAnchor, constant: 51),
             layout.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
             editorPanel.widthAnchor.constraint(equalTo: layout.widthAnchor),
@@ -319,73 +321,102 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         typingItem.submenu = typing
         main.addItem(typingItem)
 
-        let appearance = NSMenu(title: "Оформление")
-        glassMenuItem = appearance.addItem(withTitle: "Прозрачное", action: #selector(showGlass), keyEquivalent: "")
-        glassMenuItem.target = self
-        wallpaperMenuItem = appearance.addItem(withTitle: "GIF-фон", action: #selector(showWallpaper), keyEquivalent: "")
-        wallpaperMenuItem.target = self
-        appearance.addItem(withTitle: "Выбрать GIF…", action: #selector(chooseWallpaper), keyEquivalent: "").target = self
+        appearanceMenu = NSMenu(title: "Оформление")
         let appearanceItem = NSMenuItem()
-        appearanceItem.submenu = appearance
+        appearanceItem.submenu = appearanceMenu
         main.addItem(appearanceItem)
         NSApp.mainMenu = main
     }
 
-    @objc private func showGlass() { applyWallpaper(false) }
+    private func restoreBackgrounds() {
+        let defaults = UserDefaults.standard
+        let presets = [
+            ("litvin.jpeg", "Литвин цундере"), ("apothecary.jpeg", "Монолог фармацевта"),
+            ("valorant.jpg", "Valorant"), ("marin.gif", "Марин Китагава"),
+            ("genshin.jpeg", "Genshin"), ("animation.gif", "Анимация")
+        ]
+        if let directory = Bundle.main.resourceURL?.appendingPathComponent("Themes") {
+            backgrounds = presets.compactMap { entry in
+                let url = directory.appendingPathComponent(entry.0)
+                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+                return BackgroundChoice(id: "preset:" + entry.0, title: entry.1, url: url)
+            }
+        }
 
-    @objc private func showWallpaper() {
-        if wallpaper.hasImage {
-            applyWallpaper(true)
-        } else {
-            chooseWallpaper()
+        let imports = defaults.stringArray(forKey: "importedBackgrounds") ?? []
+        addBackgrounds(imports.map { URL(fileURLWithPath: $0) })
+        let oldGIF = defaults.url(forKey: "wallpaperGIF")
+        if let oldGIF { addBackgrounds([oldGIF]) }
+        let savedSelection = defaults.string(forKey: "selectedBackground")
+        let previous = (savedSelection == "" ? nil : savedSelection)
+            ?? ((defaults.bool(forKey: "showWallpaper") && oldGIF != nil) ? oldGIF?.standardizedFileURL.path : nil)
+        applyBackground(previous)
+    }
+
+    private func addBackgrounds(_ urls: [URL]) {
+        for url in urls.map(\.standardizedFileURL) where !backgrounds.contains(where: { $0.id == url.path }) {
+            backgrounds.append(BackgroundChoice(id: url.path, title: url.deletingPathExtension().lastPathComponent, url: url))
         }
     }
 
-    @objc private func chooseWallpaper() {
+    private func refreshAppearanceMenus() {
+        for menu in [appearanceMenu, appearancePicker.menu].compactMap({ $0 }) {
+            menu.removeAllItems()
+            if menu === appearancePicker.menu {
+                menu.addItem(withTitle: "Оформление", action: nil, keyEquivalent: "")
+            }
+            let transparent = menu.addItem(withTitle: "Прозрачное", action: #selector(showGlass), keyEquivalent: "")
+            transparent.target = self
+            transparent.state = selectedBackgroundID == nil ? .on : .off
+            if !backgrounds.isEmpty { menu.addItem(.separator()) }
+            for background in backgrounds {
+                let item = menu.addItem(withTitle: background.title, action: #selector(selectBackground(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = background.id
+                item.state = selectedBackgroundID == background.id ? .on : .off
+            }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Добавить фоны…", action: #selector(chooseBackgrounds), keyEquivalent: "").target = self
+        }
+        appearancePicker.selectItem(at: 0)
+    }
+
+    @objc private func showGlass() { applyBackground(nil) }
+
+    @objc private func selectBackground(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        applyBackground(id)
+    }
+
+    @objc private func chooseBackgrounds() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.gif]
+        panel.allowedContentTypes = [.gif, .jpeg, .png]
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Выбрать GIF"
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Добавить"
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let self, let url = panel.url else { return }
-            guard self.wallpaper.loadGIF(from: url) else {
-                self.status.stringValue = "Не удалось открыть выбранную GIF."
-                return
-            }
-            UserDefaults.standard.set(url, forKey: "wallpaperGIF")
-            self.applyWallpaper(true)
+            guard response == .OK, let self, let first = panel.urls.first else { return }
+            self.addBackgrounds(panel.urls)
+            let imported = self.backgrounds.filter { !$0.id.hasPrefix("preset:") }.map { $0.url.path }
+            UserDefaults.standard.set(imported, forKey: "importedBackgrounds")
+            self.applyBackground(first.standardizedFileURL.path)
         }
     }
 
-    private func applyWallpaper(_ enabled: Bool) {
-        glassWidth.isActive = false
-        wallpaperWidth.isActive = false
-        glass.isHidden = enabled
-        wallpaper.isHidden = !enabled
-        wallpaper.setPlaying(enabled)
-        (enabled ? wallpaperWidth : glassWidth).isActive = true
-        let previousFrame = window.frame
-        let availableWidth = window.screen?.visibleFrame.width ?? 1_080
-        let gifMinimumWidth = min(1_000, availableWidth)
-        window.minSize = NSSize(width: enabled ? gifMinimumWidth : 700, height: 365)
-        if enabled && previousFrame.width < gifMinimumWidth {
-            glassFrameBeforeExpansion = previousFrame
-            var expanded = previousFrame
-            let desiredWidth = min(1_080, availableWidth)
-            expanded.origin.x -= (desiredWidth - expanded.width) / 2
-            expanded.size.width = desiredWidth
-            if let visible = window.screen?.visibleFrame {
-                expanded.origin.x = max(visible.minX, min(expanded.origin.x, visible.maxX - desiredWidth))
-            }
-            window.setFrame(expanded, display: true)
-        } else if !enabled, let glassFrameBeforeExpansion {
-            self.glassFrameBeforeExpansion = nil
-            window.setFrame(glassFrameBeforeExpansion, display: true)
+    private func applyBackground(_ id: String?) {
+        let choice = backgrounds.first { $0.id == id }
+        let isVisible = choice.map { wallpaper.load(from: $0.url) } ?? false
+        if id != nil && !isVisible {
+            status.stringValue = "Фон не открылся. Добавьте файл повторно через «Оформление»."
         }
-        glassMenuItem.state = enabled ? .off : .on
-        wallpaperMenuItem.state = enabled ? .on : .off
-        UserDefaults.standard.set(enabled, forKey: "showWallpaper")
+        selectedBackgroundID = isVisible ? id : nil
+        let defaults = UserDefaults.standard
+        defaults.set(selectedBackgroundID ?? "", forKey: "selectedBackground")
+        defaults.set(isVisible, forKey: "showWallpaper")
+        glass.isHidden = isVisible
+        wallpaper.isHidden = !isVisible
+        wallpaper.setPlaying(isVisible)
+        refreshAppearanceMenus()
     }
 
     private func registerHotkeys() {
@@ -658,6 +689,12 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 private func selfTest() {
+    let viewport = NSRect(x: 0, y: 0, width: 850, height: 515)
+    for size in [NSSize(width: 1920, height: 1080), NSSize(width: 720, height: 720), NSSize(width: 720, height: 960)] {
+        let frame = backgroundFrame(image: size, in: viewport)
+        precondition(frame.insetBy(dx: -0.001, dy: -0.001).contains(viewport))
+        precondition(abs(frame.width / frame.height - size.width / size.height) < 0.001)
+    }
     precondition(canSend(to: 123, foreground: 123))
     precondition(!canSend(to: 123, foreground: 456))
     precondition(!canSend(to: 123, foreground: nil))
