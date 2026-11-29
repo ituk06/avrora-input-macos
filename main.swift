@@ -330,16 +330,25 @@ private final class HTKApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func restoreBackgrounds() {
         let defaults = UserDefaults.standard
-        let presets = [
-            ("litvin.jpeg", "Литвин цундере"), ("apothecary.jpeg", "Монолог фармацевта"),
-            ("valorant.jpg", "Valorant"), ("marin.gif", "Марин Китагава"),
-            ("genshin.jpeg", "Genshin"), ("animation.gif", "Анимация")
+        let presetNames = [
+            "litvin.jpeg": "Литвин цундере", "apothecary.jpeg": "Монолог фармацевта",
+            "valorant.jpg": "Valorant", "marin.gif": "Марин Китагава",
+            "genshin.jpeg": "Genshin", "animation.gif": "Анимация"
         ]
         if let directory = Bundle.main.resourceURL?.appendingPathComponent("Themes") {
-            backgrounds = presets.compactMap { entry in
-                let url = directory.appendingPathComponent(entry.0)
-                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-                return BackgroundChoice(id: "preset:" + entry.0, title: entry.1, url: url)
+            let keys: Set<URLResourceKey> = [.isRegularFileKey]
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles
+            )) ?? []
+            let supported = Set(["gif", "jpg", "jpeg", "png"])
+            backgrounds = files.compactMap { url in
+                guard supported.contains(url.pathExtension.lowercased()),
+                      (try? url.resourceValues(forKeys: keys).isRegularFile) == true else { return nil }
+                let filename = url.lastPathComponent
+                let title = presetNames[filename] ?? url.deletingPathExtension().lastPathComponent
+                return BackgroundChoice(id: "preset:" + filename, title: title, url: url)
+            }.sorted {
+                $0.title.localizedStandardCompare($1.title) == .orderedAscending
             }
         }
 

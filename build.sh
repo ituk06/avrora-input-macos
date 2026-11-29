@@ -8,6 +8,15 @@ payload="$build_dir/payload"
 bundle="$payload/Avrora Input.app"
 mkdir -p "$bundle/Contents/MacOS"
 cp -X Info.plist "$bundle/Contents/Info.plist"
+for file in Themes/*; do
+    [[ -f "$file" ]] || continue
+    case "$file" in
+        *.[gG][iI][fF]|*.[jJ][pP][gG]|*.[jJ][pP][eE][gG]|*.[pP][nN][gG])
+            mkdir -p "$bundle/Contents/Resources/Themes"
+            cp -X "$file" "$bundle/Contents/Resources/Themes/"
+            ;;
+    esac
+done
 
 for architecture in arm64 x86_64; do
     swiftc -O -module-cache-path "$build_dir/cache-$architecture" \
